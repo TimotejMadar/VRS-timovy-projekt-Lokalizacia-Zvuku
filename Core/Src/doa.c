@@ -3,7 +3,7 @@
  * @file    doa.c
  * @brief   Odhad smeru zvuku zo 4 mikrofónov (krížová korelácia + TDOA)
  *
- * FYZIKA
+ * FYZIKA V KOSTKE
  * Zvuk z diaľky dorazí k mikrofónom ako rovinná vlna. Mikrofón bližšie k zdroju
  * ho zachytí skôr. Rozdiel príchodu medzi mikrofónmi i a j (TDOA, tau_ij) závisí
  * len od smeru zdroja u a od vzájomnej polohy:
@@ -85,11 +85,90 @@ void doa_init(doa_t *d)
   d->result.status = DOA_STATUS_COLLECTING;
 }
 
+static void reset_accumulators(doa_t *d)
+{
+  memset(d->corr, 0, sizeof(d->corr));
+  memset(d->energy, 0, sizeof(d->energy));
+  d->active_blocks = 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Spracovanie jedného bloku (d->x je už bez DC zložky)
+ * ------------------------------------------------------------------------ */
+static void process_block(doa_t *d)
+{
+  /* int64, aby sa nič nepretieklo: 256 * (4095^2) by pre int32 už bolo na hrane */
+  int64_t e[DOA_NUM_MICS];
+  int64_t e_total = 0;
+
+  for (uint8_t m = 0; m < DOA_NUM_MICS; m++)
+  {
+    int64_t s = 0;
+    for (uint32_t n = 0; n < DOA_BLOCK_LEN; n++)
+    {
+      s += (int32_t)d->x[m][n] * (int32_t)d->x[m][n];
+    }
+    e[m] = s;
+    e_total += s;
+  }
+
+  /* 2) Detekcia ticha: RMS všetkých mikrofónov. Bez nej by sme počítali smer
+   *    z čistého šumu a displej by "skákal" náhodnými uhlami. */
+  const float mean_power = (float)e_total / (float)(DOA_NUM_MICS * DOA_BLOCK_LEN);
+  d->result.level_rms = sqrtf(mean_power);
+
+  if (d->result.level_rms < DOA_SILENCE_RMS)
+  {
+    d->silent_run++;
+    if (d->silent_run >= DOA_BLOCKS_PER_ESTIMATE)
+    {
+      /* dlhšie ticho: zabudni rozpracované aj históriu, nový zvuk začne odznova */
+      reset_accumulators(d);
+      d->hist_count = 0;
+      d->hist_idx = 0;
+      d->silent_run = DOA_BLOCKS_PER_ESTIMATE;
+      d->result.status = DOA_STATUS_SILENCE;
+    }
+    return;
+  }
+  d->silent_run = 0;
+
+  /* Ďalšie kroky (korelácia, uhol) pribudnú v nasledujúcich krokoch. */
+  (void)e;   /* energie jednotlivých mikrofónov sa použijú až pri korelácii */
+  d->result.status = DOA_STATUS_COLLECTING;
+}
+
+/* Odčítanie DC zložky: MAX4466 má výstup posunutý do stredu napájania (~2048 LSB).
+ * Korelácia by bez odčítania dominovala konštantou (DC x DC), nie signálom. */
+static void remove_dc(doa_t *d)
+{
+  for (uint8_t m = 0; m < DOA_NUM_MICS; m++)
+  {
+    int32_t sum = 0;
+    for (uint32_t n = 0; n < DOA_BLOCK_LEN; n++) { sum += d->x[m][n]; }
+    const int16_t mean = (int16_t)(sum / (int32_t)DOA_BLOCK_LEN);
+    for (uint32_t n = 0; n < DOA_BLOCK_LEN; n++) { d->x[m][n] = (int16_t)(d->x[m][n] - mean); }
+  }
+}
+
+static int skip_this_block(doa_t *d)
+{
+  const uint32_t c = d->block_counter++;
+  return (c % DOA_PROCESS_EVERY_NTH) != 0U;
+}
+
 void doa_process_block(doa_t *d, const int16_t m[DOA_NUM_MICS][DOA_BLOCK_LEN])
 {
-  /* Spracovanie pribudne v nasledujúcich krokoch. */
-  (void)d;
-  (void)m;
+  if (skip_this_block(d)) { return; }
+
+  /* Blok hneď skopírujeme: pôvodné dáta (DMA buffer) môžu byť čoskoro prepísané
+   * a DC zložku odstraňujeme v kópii, nie vo vstupe. */
+  for (uint8_t i = 0; i < DOA_NUM_MICS; i++)
+  {
+    memcpy(d->x[i], m[i], sizeof(d->x[i]));
+  }
+  remove_dc(d);
+  process_block(d);
 }
 
 const doa_result_t *doa_get_result(const doa_t *d)
