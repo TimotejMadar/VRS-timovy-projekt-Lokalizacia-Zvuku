@@ -133,8 +133,41 @@ static void process_block(doa_t *d)
   }
   d->silent_run = 0;
 
-  /* Ďalšie kroky (korelácia, uhol) pribudnú v nasledujúcich krokoch. */
-  (void)e;   /* energie jednotlivých mikrofónov sa použijú až pri korelácii */
+  /* 3) Krížová korelácia pre obe uhlopriečky.
+   *    R_ij[k] = sum_n x_i[n] * x_j[n+k]  pre k = -L .. +L.
+   *    Keď sú signály rovnaké, ale j je oneskorené o k vzoriek, je v R_ij[k]
+   *    ostré maximum: tam sa "zhodujú". Tak zmeriame časový rozdiel. */
+  for (uint8_t p = 0; p < DOA_NUM_PAIRS; p++)
+  {
+    const int16_t *xi = d->x[k_pair[p][0]];
+    const int16_t *xj = d->x[k_pair[p][1]];
+    const int L = d->lag_max[p];
+
+    for (int k = -L; k <= L; k++)
+    {
+      const int n0 = (k < 0) ? -k : 0;
+      const int n1 = (k < 0) ? (int)DOA_BLOCK_LEN : ((int)DOA_BLOCK_LEN - k);
+      int64_t s = 0;
+      for (int n = n0; n < n1; n++)
+      {
+        s += (int32_t)xi[n] * (int32_t)xj[n + k];
+      }
+      /* Sčítavanie korelácií cez 8 blokov: signál sa sčíta "koherentne" (rastie
+       * lineárne), nekorelovaný šum len odmocninou, takže pomer signál/šum sa zlepší. */
+      d->corr[p][k + DOA_MAX_LAG] += (float)s;
+    }
+  }
+  for (uint8_t m = 0; m < DOA_NUM_MICS; m++)
+  {
+    d->energy[m] += (float)e[m];
+  }
+  d->active_blocks++;
+
+  if (d->active_blocks >= DOA_BLOCKS_PER_ESTIMATE)
+  {
+    /* odhad pribudne v ďalšom kroku */
+    reset_accumulators(d);
+  }
   d->result.status = DOA_STATUS_COLLECTING;
 }
 
