@@ -42,6 +42,15 @@ static const uint8_t k_pair[DOA_NUM_PAIRS][2] =
   {0, 2}, {1, 3}
 };
 
+#define PI_F  3.14159265358979f
+
+static float wrap_360(float a)
+{
+  while (a < 0.0f)    { a += 360.0f; }
+  while (a >= 360.0f) { a -= 360.0f; }
+  return a;
+}
+
 /* ---------------------------------------------------------------------------
  * Inicializácia: všetko, čo závisí len od geometrie, spočítame jedenkrát.
  * ------------------------------------------------------------------------ */
@@ -103,7 +112,7 @@ static float lag_value(const doa_t *d, uint8_t p, int k)
 }
 
 /* ---------------------------------------------------------------------------
- * Odhad po nazbieraní DOA_BLOCKS_PER_ESTIMATE blokov: zatiaľ len TDOA.
+ * Odhad po nazbieraní DOA_BLOCKS_PER_ESTIMATE blokov: TDOA a uhol (bez vyhladenia).
  * ------------------------------------------------------------------------ */
 static int doa_estimate(doa_t *d)
 {
@@ -141,6 +150,28 @@ static int doa_estimate(doa_t *d)
     d->tdoa_s[p] = tau[p];
   }
 
+  /* 3) Najmenšie štvorce: v = (A^T A)^-1 . A^T . tau, kde v = u / c */
+  float b0 = 0.0f, b1 = 0.0f;
+  for (uint8_t p = 0; p < DOA_NUM_PAIRS; p++)
+  {
+    b0 += d->pair_vec[p][0] * tau[p];
+    b1 += d->pair_vec[p][1] * tau[p];
+  }
+  const float vx = d->inv_ata[0][0] * b0 + d->inv_ata[0][1] * b1;
+  const float vy = d->inv_ata[1][0] * b0 + d->inv_ata[1][1] * b1;
+
+  /* Kontrola konzistencie: |v| * c má byť približne 1 (u je jednotkový vektor).
+   * Ak nie, namerané TDOA si protirečia (odraz, rušenie, viac zdrojov). */
+  const float norm = sqrtf(vx * vx + vy * vy);
+  const float speed_ratio = norm * DOA_SPEED_OF_SOUND;
+  if ((speed_ratio < DOA_SPEED_NORM_MIN) || (speed_ratio > DOA_SPEED_NORM_MAX))
+  {
+    return 0;
+  }
+
+  /* 4) Uhol: vx ~ sin(theta), vy ~ cos(theta)  ->  theta = atan2(vx, vy) */
+  d->result.angle_raw_deg = wrap_360(atan2f(vx, vy) * 180.0f / PI_F);
+  d->result.angle_deg = d->result.angle_raw_deg;
   return 1;
 }
 
@@ -217,10 +248,13 @@ static void process_block(doa_t *d)
 
   if (d->active_blocks >= DOA_BLOCKS_PER_ESTIMATE)
   {
-    (void)doa_estimate(d);   /* zatiaľ len TDOA, uhol pribudne v ďalšom kroku */
+    d->result.status = doa_estimate(d) ? DOA_STATUS_OK : DOA_STATUS_LOW_QUALITY;
     reset_accumulators(d);
   }
-  d->result.status = DOA_STATUS_COLLECTING;
+  else if (d->result.status == DOA_STATUS_SILENCE)
+  {
+    d->result.status = DOA_STATUS_COLLECTING;
+  }
 }
 
 /* Odčítanie DC zložky: MAX4466 má výstup posunutý do stredu napájania (~2048 LSB).
