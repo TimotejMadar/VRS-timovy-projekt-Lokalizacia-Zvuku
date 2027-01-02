@@ -21,6 +21,7 @@
  */
 #include "doa.h"
 
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -90,6 +91,57 @@ static void reset_accumulators(doa_t *d)
   memset(d->corr, 0, sizeof(d->corr));
   memset(d->energy, 0, sizeof(d->energy));
   d->active_blocks = 0;
+}
+
+/* Normalizovaná korelácia pre dvojicu p a oneskorenie k.
+ * Pre väčšie |k| sa v bloku prekrýva menej vzoriek (N - |k|), preto delíme ich
+ * počtom - inak by korelácia umelo klesala s |k| a maximum by sa ťahalo k nule. */
+static float lag_value(const doa_t *d, uint8_t p, int k)
+{
+  const int overlap = (int)DOA_BLOCK_LEN - ((k < 0) ? -k : k);
+  return d->corr[p][k + DOA_MAX_LAG] / ((float)d->active_blocks * (float)overlap);
+}
+
+/* ---------------------------------------------------------------------------
+ * Odhad po nazbieraní DOA_BLOCKS_PER_ESTIMATE blokov: zatiaľ len TDOA.
+ * ------------------------------------------------------------------------ */
+static int doa_estimate(doa_t *d)
+{
+  float tau[DOA_NUM_PAIRS];
+
+  for (uint8_t p = 0; p < DOA_NUM_PAIRS; p++)
+  {
+    const int L = d->lag_max[p];
+
+    /* 1) Hrubé maximum korelácie = celé vzorky oneskorenia */
+    int   k_best = 0;
+    float y_best = -FLT_MAX;
+    for (int k = -L; k <= L; k++)
+    {
+      const float y = lag_value(d, p, k);
+      if (y > y_best) { y_best = y; k_best = k; }
+    }
+
+    /* 2) Parabolická interpolácia: cez maximum a jeho dvoch susedov preložíme
+     *    parabolu a nájdeme jej vrchol. Takto dostaneme oneskorenie aj na
+     *    zlomky vzorky. Vzorka je pri 100 kHz 10 us = 3,4 mm dráhy zvuku, čo je
+     *    pri 10 cm základni hrubé rozlíšenie; interpolácia ho výrazne zlepší. */
+    float delta = 0.0f;
+    if ((k_best > -L) && (k_best < L))
+    {
+      const float ym = lag_value(d, p, k_best - 1);
+      const float yp = lag_value(d, p, k_best + 1);
+      const float den = ym - 2.0f * y_best + yp;
+      if (den < 0.0f) { delta = 0.5f * (ym - yp) / den; }
+    }
+
+    /* R_ij[k] = sum x_i[n] * x_j[n+k]: maximum pri k znamená, že j dostalo
+     * signál o k vzoriek NESKÔR než i, teda tau_ij = t_i - t_j = -k / fs. */
+    tau[p] = -((float)k_best + delta) / DOA_SAMPLE_RATE_HZ;
+    d->tdoa_s[p] = tau[p];
+  }
+
+  return 1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -165,7 +217,7 @@ static void process_block(doa_t *d)
 
   if (d->active_blocks >= DOA_BLOCKS_PER_ESTIMATE)
   {
-    /* odhad pribudne v ďalšom kroku */
+    (void)doa_estimate(d);   /* zatiaľ len TDOA, uhol pribudne v ďalšom kroku */
     reset_accumulators(d);
   }
   d->result.status = DOA_STATUS_COLLECTING;
